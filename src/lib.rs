@@ -169,7 +169,7 @@ unsafe fn init_vanilla_core() {
     }
 
     let hwnd = ptr::read_volatile(ADDR_HWND as *const HWND);
-    if !hwnd.is_null() {
+    if hwnd != 0 {
         enable_raw_mouse(hwnd);
     }
 }
