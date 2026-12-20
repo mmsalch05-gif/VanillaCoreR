@@ -1,0 +1,18 @@
+[package]
+name = "vanilla_core_rs"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+retour = { version = "0.3", features = ["static-detour"] }
+windows-sys = { version = "0.52", features = [
+    "Win32_Foundation",
+    "Win32_System_Memory",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Performance",
+    "Win32_System_SystemServices",
+    "Win32_UI_Input",
+] }
