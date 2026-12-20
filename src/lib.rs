@@ -1,4 +1,3 @@
-use retour::static_detour;
 use std::ffi::{c_void, CStr};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -6,7 +5,9 @@ use std::thread;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
-use windows_sys::Win32::System::Memory::{VirtualProtect, PAGE_EXECUTE_READWRITE};
+use windows_sys::Win32::System::Memory::{
+    VirtualAlloc, VirtualProtect, MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE,
+};
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows_sys::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 use windows_sys::Win32::UI::Input::{RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_INPUTSINK};
@@ -22,10 +23,7 @@ const ADDR_FRAME_DELAY: usize = 0x53E94C;
 const ADDR_HWND: usize = 0xC97C1C;
 
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
-
-static_detour! {
-    static HookCTimerUpdate: unsafe extern "C" fn();
-}
+static mut ORIG_CTIMER_UPDATE: Option<unsafe extern "C" fn()> = None;
 
 struct PhysicsTimer {
     freq: i64,
@@ -68,13 +66,60 @@ impl PhysicsTimer {
 
 static mut TIMER: Option<PhysicsTimer> = None;
 
-unsafe fn hooked_ctimer_update() {
+unsafe extern "C" fn hooked_ctimer_update() {
     if let Some(timer) = TIMER.as_mut() {
         if timer.should_step_physics() {
-            HookCTimerUpdate.call();
+            if let Some(orig) = ORIG_CTIMER_UPDATE {
+                orig();
+            }
         }
+    } else if let Some(orig) = ORIG_CTIMER_UPDATE {
+        orig();
+    }
+}
+
+/// Устанавливает 5-байтный JMP-хук (x86) с созданием трамплина для вызова оригинала
+unsafe fn install_x86_hook(target: usize, detour: usize) -> Option<usize> {
+    // Выделяем исполняемую память под трамплин (6 оригинальных байт CTimer::Update + 5 байт JMP)
+    let trampoline = VirtualAlloc(
+        ptr::null(),
+        16,
+        MEM_COMMIT | MEM_RESERVE,
+        PAGE_EXECUTE_READWRITE,
+    ) as usize;
+
+    if trampoline == 0 {
+        return None;
+    }
+
+    // Пролог CTimer::Update в GTA SA 1.0 US (0x561B10) занимает ровно 6 байт:
+    // 51 (push ecx) + A1 64 CB B7 00 (mov eax, [0xB7CB64])
+    let stolen_len = 6;
+    ptr::copy_nonoverlapping(target as *const u8, trampoline as *mut u8, stolen_len);
+
+    // Прыжок из трамплина обратно в оригинал (target + 6)
+    let jmp_back_addr = trampoline + stolen_len;
+    let rel_back = ((target + stolen_len) as isize - (jmp_back_addr + 5) as isize) as i32;
+    ptr::write_volatile(jmp_back_addr as *mut u8, 0xE9);
+    ptr::write_unaligned((jmp_back_addr + 1) as *mut i32, rel_back);
+
+    // Ставим JMP на нашу функцию в начало оригинала
+    let mut old_protect = 0;
+    if VirtualProtect(
+        target as *mut c_void,
+        stolen_len,
+        PAGE_EXECUTE_READWRITE,
+        &mut old_protect,
+    ) != 0
+    {
+        let rel_detour = (detour as isize - (target + 5) as isize) as i32;
+        ptr::write_volatile(target as *mut u8, 0xE9);
+        ptr::write_unaligned((target + 1) as *mut i32, rel_detour);
+        ptr::write_volatile((target + 5) as *mut u8, 0x90); // NOP для выравнивания
+        VirtualProtect(target as *mut c_void, stolen_len, old_protect, &mut old_protect);
+        Some(trampoline)
     } else {
-        HookCTimerUpdate.call();
+        None
     }
 }
 
@@ -106,9 +151,10 @@ unsafe fn init_vanilla_core() {
     ptr::write_volatile(ADDR_FPS_LIMIT as *mut u32, 0);
 
     TIMER = Some(PhysicsTimer::new());
-    let target_fn: unsafe extern "C" fn() = std::mem::transmute(ADDR_CTIMER_UPDATE);
-    if let Ok(detour) = HookCTimerUpdate.initialize(target_fn, hooked_ctimer_update) {
-        let _ = detour.enable();
+    if let Some(trampoline) =
+        install_x86_hook(ADDR_CTIMER_UPDATE, hooked_ctimer_update as usize)
+    {
+        ORIG_CTIMER_UPDATE = Some(std::mem::transmute(trampoline));
     }
 
     let samp_name = CStr::from_bytes_with_nul_unchecked(b"samp.dll\0");
